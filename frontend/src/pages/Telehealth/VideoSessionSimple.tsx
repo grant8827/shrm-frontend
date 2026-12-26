@@ -37,6 +37,7 @@ import { apiClient } from '../../services/apiClient';
 import { useTelehealthMedia } from '../../hooks/telehealth/useTelehealthMedia';
 import { useWebRTC } from '../../hooks/telehealth/useWebRTC';
 import { webSocketService, WebSocketMessage } from '../../services/webSocketService';
+import { beginCallActivity } from '../../utils/callActivity';
 import type { SessionDetails } from '../../types'; // Update this path if needed based on where SessionDetails is actually defined
 
 interface TranscriptEntry {
@@ -58,7 +59,7 @@ const VideoSession: React.FC = () => {
   const [sessionDuration, setSessionDuration] = useState(0);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [sessionData, setSessionData] = useState<SessionDetails | null>(null);
-  const [sessionError, setSessionError] = useState<'not_found' | 'forbidden' | 'not_started' | null>(null);
+  const [sessionError, setSessionError] = useState<'not_found' | 'forbidden' | 'not_started' | 'unavailable' | 'replaced' | null>(null);
 
   // Recording and Transcription
   const [isRecording, setIsRecording] = useState(false);
@@ -78,7 +79,10 @@ const VideoSession: React.FC = () => {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const transcriptionRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingStartedAtRef = useRef<number | null>(null);
-  const participantCountRef = useRef(0);
+  // Other people in the room, by user id, so someone who reconnects before
+  // their old connection times out is never counted twice.
+  const remoteUserIdsRef = useRef<Set<string>>(new Set());
+  const iceServersRef = useRef<RTCIceServer[]>([]);
   // Stable refs so connectWebSocket closures always call the latest version without stale-closure issues
   const startLocalTranscriptionRef = useRef<((speakerRole: 'therapist' | 'patient') => boolean) | null>(null);
   const stopAndSaveTranscriptionRef = useRef<(() => Promise<void>) | null>(null);
@@ -134,7 +138,11 @@ const VideoSession: React.FC = () => {
     sendMessage,
     onError: showError,
     isInitiatorRef,
+    iceServersRef,
   });
+
+  // Keep other open tabs from signing us out while this page is open.
+  useEffect(() => beginCallActivity(), []);
 
   // Fetch session details
   useEffect(() => {
@@ -142,7 +150,8 @@ const VideoSession: React.FC = () => {
       try {
         // Joining is authorized for either assigned participant and promotes a
         // scheduled session to active before the room is loaded.
-        await apiClient.post(`/api/telehealth/sessions/${sessionId}/join`);
+        const joined = await apiClient.post(`/api/telehealth/sessions/${sessionId}/join`);
+        iceServersRef.current = joined.data?.iceServers ?? [];
         const response = await apiClient.get(`/api/telehealth/sessions/${sessionId}/`);
         const session = response.data as SessionDetails;
         setRoomId(session.room_id);
@@ -155,7 +164,8 @@ const VideoSession: React.FC = () => {
         } else if (status === 403) {
           setSessionError('forbidden');
         } else {
-          setSessionError('not_found');
+          // Expired for the day (409), or the server could not be reached.
+          setSessionError(status === 409 ? 'not_found' : 'unavailable');
           console.error('[VIDEO] Error fetching session:', error);
         }
       }
@@ -263,21 +273,6 @@ const VideoSession: React.FC = () => {
     // Clear any stale listeners from a previous connection to prevent duplicate handlers
     webSocketService.clearListeners();
 
-    try {
-      await webSocketService.connect(
-        sessionId ?? roomId,
-        user.id,
-        state.token ?? '',
-        `${user.firstName} ${user.lastName}`.trim() || user.username,
-        user.role,
-      );
-    } catch (err) {
-      console.error('[VIDEO] Socket.io connection error:', err);
-      showError('Failed to connect to session server');
-      return;
-    }
-
-    // Join the signaling room AFTER registering listeners so no events are missed
     // ── Inbound signaling handlers ───────────────────────────────────────────
 
     // room-joined: sent to US when we enter a room that already has participants.
@@ -290,10 +285,10 @@ const VideoSession: React.FC = () => {
         const first = others[0];
         const name = first.displayName || 'A participant';
         console.log('[VIDEO] Room already has participants:', others);
-        participantCountRef.current = others.length;
-        setParticipantCount(others.length + 1); // +1 for ourselves
         setParticipantName(name);
       }
+      remoteUserIdsRef.current = new Set(others.map((other) => other.userId));
+      setParticipantCount(others.length + 1); // +1 for ourselves
     });
 
     // participant-joined: sent to EXISTING participants when someone new arrives.
@@ -302,29 +297,23 @@ const VideoSession: React.FC = () => {
       const name = (data.displayName as string) || 'A participant';
       console.log('[VIDEO] Participant joined:', name);
       showSuccess(`${name} joined the session`);
-      participantCountRef.current += 1;
-      setParticipantCount(participantCountRef.current + 1);
+      remoteUserIdsRef.current.add(data.userId as string);
+      setParticipantCount(remoteUserIdsRef.current.size + 1);
       setParticipantName(name);
       isInitiatorRef.current = true;
-      // Recreate the PC if the previous one was torn down during a leave/rejoin
-      // race. createOffer() cannot run without an active RTCPeerConnection.
+      // Always start from a fresh connection: whoever just arrived has no
+      // memory of an earlier one, even if ours still looks alive.
       const localStream = localStreamRef.current;
       if (!localStream) {
         console.warn('[VIDEO] Participant joined but local stream is not ready yet');
         return;
       }
 
-      const needsPeerConnection = connectionState === 'closed' || connectionState === 'failed';
-      if (needsPeerConnection) {
-        void initializePeerConnection(localStream, true)
-          .then(() => createOffer())
-          .catch((err) => {
-            console.error('[VIDEO] Failed to rebuild peer connection before offer:', err);
-          });
-        return;
-      }
-
-      void createOffer();
+      void initializePeerConnection(localStream, true)
+        .then(() => createOffer())
+        .catch((err) => {
+          console.error('[VIDEO] Failed to build peer connection before offer:', err);
+        });
       // If therapist was already transcribing when the participant joined, re-signal them to start.
       if (transcriptionRecorderRef.current && userRef.current && ['admin', 'therapist', 'staff'].includes(userRef.current.role)) {
         webSocketService.sendMessage({ type: 'start-transcription', sessionId: sessionIdRef.current ?? '', timestamp: new Date() });
@@ -337,7 +326,9 @@ const VideoSession: React.FC = () => {
       const offer = data.offer as RTCSessionDescriptionInit | undefined;
       const stream = localStreamRef.current;
       if (stream && offer) {
-        await handleOffer(offer, stream);
+        // If both sides offer at once, the lower user id gives way.
+        const yieldOnCollision = (userRef.current?.id ?? '') < String(data.fromUserId ?? '');
+        await handleOffer(offer, stream, yieldOnCollision);
       } else {
         console.warn('[VIDEO] Received offer but local stream is not ready. stream:', !!stream, 'offer:', !!offer);
       }
@@ -353,29 +344,44 @@ const VideoSession: React.FC = () => {
       if (candidate) await addIceCandidate(candidate);
     });
 
-    // buffered-candidates: server replays ICE candidates that were queued in Redis
-    // during the 10-second reconnection window. Without this handler they are lost.
-    webSocketService.on('buffered-candidates', async (data) => {
-      const candidates = (data.candidates as RTCIceCandidateInit[]) ?? [];
-      if (candidates.length > 0) {
-        console.log('[VIDEO] Processing', candidates.length, 'buffered ICE candidates from server');
-        for (const candidate of candidates) {
-          await addIceCandidate(candidate);
-        }
-      }
-    });
-
-    webSocketService.on('participant-left', () => {
+    webSocketService.on('participant-left', (data) => {
+      if (!remoteUserIdsRef.current.delete(data.userId as string)) return;
       console.log('[VIDEO] Participant left');
-      showError('Other participant left the session');
-      participantCountRef.current = Math.max(0, participantCountRef.current - 1);
-      setParticipantCount(participantCountRef.current + 1);
+      setParticipantCount(remoteUserIdsRef.current.size + 1);
+      if (remoteUserIdsRef.current.size > 0) return;
+      showInfo('The other participant disconnected. They can rejoin this session.');
       setParticipantName('');
       closePeerConnection();
     });
 
     webSocketService.on('disconnected', () => {
-      showError('Connection to session server lost');
+      showInfo('Connection interrupted. Reconnecting...');
+      // The server ends its side of the transcription with the connection.
+      if (transcriptionRecorderRef.current) {
+        void stopAndSaveTranscriptionRef.current?.();
+        showError('Transcription stopped because the connection was interrupted. Please start it again.');
+      }
+    });
+
+    webSocketService.on('reconnected', () => showSuccess('Reconnected to the session'));
+
+    let delayReported = false;
+    webSocketService.on('connection-delayed', () => {
+      if (delayReported) return;
+      delayReported = true;
+      showInfo('Having trouble reaching the session server. Still trying...');
+    });
+
+    webSocketService.on('connection-refused', () => setSessionError('unavailable'));
+
+    webSocketService.on('join-error', () => setSessionError('forbidden'));
+
+    // This session was opened in another tab or device, which now has the call.
+    webSocketService.on('session-replaced', () => {
+      stopLocalMedia();
+      closePeerConnection();
+      webSocketService.disconnect();
+      setSessionError('replaced');
     });
 
     webSocketService.on('request-transcription', (data) => {
@@ -474,13 +480,26 @@ const VideoSession: React.FC = () => {
       }
     });
 
-    // Join the room AFTER handlers are registered
+    // Connect and join only AFTER handlers are registered so nothing is missed
+    try {
+      await webSocketService.connect(
+        sessionId ?? roomId,
+        user.id,
+        `${user.firstName} ${user.lastName}`.trim() || user.username,
+        user.role,
+      );
+    } catch (err) {
+      console.error('[VIDEO] Socket.io connection error:', err);
+      showError('Failed to connect to session server');
+      return;
+    }
+
     webSocketService.joinRoom(roomId, sessionId ?? undefined);
 
     showSuccess('Connected to session server');
   // localStream intentionally omitted — we use localStreamRef instead to avoid stale closures
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomId, sessionId, user, showSuccess, showError, createOffer, handleOffer, handleAnswer, addIceCandidate, closePeerConnection, connectionState, initializePeerConnection]);
+  }, [roomId, sessionId, user, showSuccess, showError, createOffer, handleOffer, handleAnswer, addIceCandidate, closePeerConnection, initializePeerConnection]);
 
   // A failed initial getUserMedia attempt prevents initSession from creating the
   // peer connection or joining signaling. Retry must resume that whole startup
@@ -496,7 +515,7 @@ const VideoSession: React.FC = () => {
       await initializePeerConnection(stream, false);
       if (!webSocketService.isWebSocketConnected()) {
         await connectWebSocket();
-      } else if (participantCountRef.current > 0) {
+      } else if (remoteUserIdsRef.current.size > 0) {
         // This path covers a stream that was recovered while signaling stayed
         // connected. Renegotiate so the peer receives the replacement tracks.
         isInitiatorRef.current = true;
@@ -779,7 +798,18 @@ const VideoSession: React.FC = () => {
         message: 'This session is scheduled but has not started yet. Please wait in the waiting room or come back at your appointment time.',
         color: '#3b82f6',
       },
+      unavailable: {
+        title: 'Connection Problem',
+        message: 'We could not reach the session right now. Check your internet connection and try again.',
+        color: '#3b82f6',
+      },
+      replaced: {
+        title: 'Session Open Somewhere Else',
+        message: 'You joined this session in another tab or on another device. You can close this page, or move the call here.',
+        color: '#3b82f6',
+      },
     }[sessionError];
+    const canReload = sessionError === 'unavailable' || sessionError === 'replaced';
 
     return (
       <Box sx={{ height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', bgcolor: '#1a1a1a' }}>
@@ -797,10 +827,10 @@ const VideoSession: React.FC = () => {
           </Typography>
           <Button
             variant="contained"
-            onClick={() => navigate('/telehealth')}
+            onClick={() => (canReload ? window.location.reload() : navigate('/telehealth'))}
             sx={{ bgcolor: errorConfig.color, '&:hover': { bgcolor: errorConfig.color, opacity: 0.85 } }}
           >
-            Back to Telehealth
+            {sessionError === 'replaced' ? 'Use This Page' : canReload ? 'Try Again' : 'Back to Telehealth'}
           </Button>
         </Box>
       </Box>

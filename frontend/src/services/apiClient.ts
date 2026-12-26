@@ -1,4 +1,5 @@
 import axios, { InternalAxiosRequestConfig } from 'axios';
+import { expireSession, refreshSession } from './sessionManager';
 
 // Strip a trailing /api so that request paths like '/api/billing/...' are never doubled.
 const rawBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) || 'http://localhost:8000';
@@ -24,67 +25,21 @@ apiClient.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// --- Auto token refresh on 401 ---
-let isRefreshing = false;
-let refreshQueue: ((token: string) => void)[] = [];
-
-const processQueue = (token: string) => {
-  refreshQueue.forEach((cb) => cb(token));
-  refreshQueue = [];
-};
-
+// On 401, renew the login once and retry the request.
 apiClient.interceptors.response.use(
   (response) => response,
   async (error) => {
-    const originalRequest = error.config as InternalAxiosRequestConfig & { _retry?: boolean };
+    const originalRequest = error.config as (InternalAxiosRequestConfig & { _retry?: boolean }) | undefined;
 
-    if (error.response?.status === 401 && !originalRequest._retry) {
-      const refreshToken = localStorage.getItem('refresh_token');
-
-      if (!refreshToken) {
-        // No refresh token — redirect to login
-        localStorage.clear();
-        window.location.href = '/login';
-        return Promise.reject(error);
-      }
-
-      if (isRefreshing) {
-        // Queue this request until refresh completes
-        return new Promise((resolve) => {
-          refreshQueue.push((token: string) => {
-            originalRequest.headers.Authorization = `Bearer ${token}`;
-            resolve(apiClient(originalRequest));
-          });
-        });
-      }
-
+    if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
       originalRequest._retry = true;
-      isRefreshing = true;
+      const result = await refreshSession();
 
-      try {
-        const res = await axios.post(
-          `${baseURL}/api/auth/refresh/`,
-          { refresh: refreshToken },
-          { headers: { 'Content-Type': 'application/json' } }
-        );
-
-        const newAccessToken: string = res.data.access;
-        const newRefreshToken: string | undefined = res.data.refresh;
-
-        localStorage.setItem('access_token', newAccessToken);
-        if (newRefreshToken) localStorage.setItem('refresh_token', newRefreshToken);
-
-        processQueue(newAccessToken);
-        originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+      if (result.status === 'ok') {
+        originalRequest.headers.Authorization = `Bearer ${result.token}`;
         return apiClient(originalRequest);
-      } catch (refreshError) {
-        // Refresh failed — force re-login
-        localStorage.clear();
-        window.location.href = '/login';
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
       }
+      if (result.status === 'expired') expireSession();
     }
 
     return Promise.reject(error);

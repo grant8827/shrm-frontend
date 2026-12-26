@@ -4,8 +4,13 @@ interface UseWebRTCProps {
   sendMessage: (message: any) => void;
   onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
   onError: (message: string) => void;
-  isInitiatorRef?: React.RefObject<boolean>;
+  isInitiatorRef?: React.MutableRefObject<boolean>;
+  /** STUN/TURN servers issued by our backend when joining the session. */
+  iceServersRef?: React.MutableRefObject<RTCIceServer[]>;
 }
+
+/** The SDP session id is unique to one RTCPeerConnection and never changes. */
+const sdpSessionId = (sdp?: string): string | undefined => sdp?.match(/^o=\S+ (\S+)/m)?.[1];
 
 interface UseWebRTCResult {
   remoteVideoRef: React.RefObject<HTMLVideoElement>;
@@ -13,7 +18,7 @@ interface UseWebRTCResult {
   isRemotePlaybackBlocked: boolean;
   initializePeerConnection: (localStream: MediaStream, isInitiator: boolean) => Promise<void>;
   createOffer: (isRestart?: boolean) => Promise<void>;
-  handleOffer: (offer: RTCSessionDescriptionInit, localStream: MediaStream) => Promise<void>;
+  handleOffer: (offer: RTCSessionDescriptionInit, localStream: MediaStream, yieldOnCollision?: boolean) => Promise<void>;
   handleAnswer: (answer: RTCSessionDescriptionInit) => Promise<void>;
   addIceCandidate: (candidate: RTCIceCandidateInit) => Promise<void>;
   closePeerConnection: () => void;
@@ -26,6 +31,7 @@ export const useWebRTC = ({
   onConnectionStateChange,
   onError,
   isInitiatorRef: externalIsInitiatorRef,
+  iceServersRef,
 }: UseWebRTCProps): UseWebRTCResult => {
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
@@ -70,14 +76,20 @@ export const useWebRTC = ({
           'stun:stun.cloudflare.com:3478',
         ];
 
-    const servers: RTCIceServer[] = stunUrls.map((url) => ({ urls: url }));
+    const issuedServers = iceServersRef?.current ?? [];
+    const hasIssuedTurn = issuedServers.some((server) =>
+      [server.urls].flat().some((url) => url.startsWith('turn'))
+    );
+    const servers: RTCIceServer[] = hasIssuedTurn
+      ? [...issuedServers]
+      : stunUrls.map((url) => ({ urls: url }));
 
-    const hasDedicatedTurn = Boolean(
+    const hasDedicatedTurn = hasIssuedTurn || Boolean(
       configuredTurnUrls && configuredTurnUrls.length > 0 && turnUsername && turnCredential
     );
 
     if (hasDedicatedTurn) {
-      if (configuredTurnUrls) {
+      if (!hasIssuedTurn && configuredTurnUrls) {
         servers.push({
           urls: configuredTurnUrls,
           username: turnUsername,
@@ -103,7 +115,9 @@ export const useWebRTC = ({
 
     return {
       iceServers: servers,
-      iceCandidatePoolSize: 10,
+      // One transport for audio and video, and no pre-gathering: each spare
+      // candidate would hold a port open on our small relay.
+      bundlePolicy: 'max-bundle',
       iceTransportPolicy: forceRelay ? 'relay' : 'all',
     };
   };
@@ -118,6 +132,8 @@ export const useWebRTC = ({
       peerConnectionRef.current = null;
     }
     
+    // Candidates only make sense for the connection they were sent for.
+    pendingIceCandidatesRef.current = [];
     remoteStreamRef.current = null;
     setRemoteStream(null);
     if (remoteVideoRef.current) {
@@ -138,6 +154,8 @@ export const useWebRTC = ({
     console.log('[useWebRTC] Initializing RTCPeerConnection');
     const pc = new RTCPeerConnection(buildIceConfiguration());
     peerConnectionRef.current = pc;
+    iceRestartAttemptsRef.current = 0;
+    setConnectionState('new');
 
     // Add local tracks
     localStream.getTracks().forEach((track) => {
@@ -282,18 +300,6 @@ export const useWebRTC = ({
       };
     };
 
-    // Process any pending candidates
-    if (pendingIceCandidatesRef.current.length > 0) {
-        console.log(`[useWebRTC] Adding ${pendingIceCandidatesRef.current.length} pending candidates`);
-        for (const candidate of pendingIceCandidatesRef.current) {
-            try {
-                await pc.addIceCandidate(candidate);
-            } catch (e) {
-                console.error('[useWebRTC] Error adding pending candidate', e);
-            }
-        }
-        pendingIceCandidatesRef.current = [];
-    }
   }, [closePeerConnection, sendMessage, onConnectionStateChange, onError]);
 
   const createOffer = useCallback(async (isRestart = false) => {
@@ -316,57 +322,77 @@ export const useWebRTC = ({
     }
   }, [sendMessage, onError]);
 
-  const handleOffer = useCallback(async (offer: RTCSessionDescriptionInit, localStream: MediaStream) => {
+  const flushPendingCandidates = async (pc: RTCPeerConnection) => {
+    const candidates = pendingIceCandidatesRef.current;
+    pendingIceCandidatesRef.current = [];
+    for (const candidate of candidates) {
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch (e) {
+        console.error('[useWebRTC] Error adding pending candidate', e);
+      }
+    }
+  };
+
+  const handleOffer = useCallback(async (
+    offer: RTCSessionDescriptionInit,
+    localStream: MediaStream,
+    yieldOnCollision = true,
+  ) => {
     console.log('[useWebRTC] Handling offer from peer');
-    // If we haven't initialized yet, do so (as responder)
-    if (!peerConnectionRef.current) {
-      console.log('[useWebRTC] No peer connection, initializing as responder');
+    const existing = peerConnectionRef.current;
+    const collision = existing?.signalingState === 'have-local-offer';
+    // Both sides offered at once (e.g. both reconnected): exactly one yields.
+    if (collision && !yieldOnCollision) {
+      console.log('[useWebRTC] Ignoring simultaneous offer; ours takes priority');
+      return;
+    }
+    if (externalIsInitiatorRef) externalIsInitiatorRef.current = false;
+
+    // An offer from a new connection on the other side cannot be applied to a
+    // connection that was negotiated with their previous one.
+    const previousId = sdpSessionId(existing?.remoteDescription?.sdp);
+    const peerRestarted = previousId !== undefined && previousId !== sdpSessionId(offer.sdp);
+    if (!existing || existing.connectionState === 'closed' || collision || peerRestarted) {
       await initializePeerConnection(localStream, false);
     }
-    
-    if (!peerConnectionRef.current) {
+
+    const pc = peerConnectionRef.current;
+    if (!pc) {
       console.error('[useWebRTC] Failed to initialize peer connection');
       return;
     }
 
     try {
-      await peerConnectionRef.current.setRemoteDescription(new RTCSessionDescription(offer));
-      console.log('[useWebRTC] Remote description set, creating answer');
-      const answer = await peerConnectionRef.current.createAnswer();
-      await peerConnectionRef.current.setLocalDescription(answer);
-      console.log('[useWebRTC] Answer created, sending to peer');
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
       sendMessage({
         type: 'answer',
         answer,
       });
-      
-      // Process pending candidates now that we have remote description
-      if (pendingIceCandidatesRef.current.length > 0) {
-         console.log(`[useWebRTC] Processing ${pendingIceCandidatesRef.current.length} pending candidates`);
-         for (const candidate of pendingIceCandidatesRef.current) {
-             await peerConnectionRef.current.addIceCandidate(candidate);
-         }
-         pendingIceCandidatesRef.current = [];
-      }
-
+      await flushPendingCandidates(pc);
     } catch (err: any) {
+      // Replaced by a newer connection while negotiating; not a failure.
+      if (peerConnectionRef.current !== pc) return;
       console.error('[useWebRTC] Error handling offer:', err);
       onError('Failed to handle connection offer.');
     }
-  }, [initializePeerConnection, sendMessage, onError]);
+  }, [initializePeerConnection, sendMessage, onError, externalIsInitiatorRef]);
 
   const handleAnswer = useCallback(async (answer: RTCSessionDescriptionInit) => {
-    if (!peerConnectionRef.current) {
-      console.error('[useWebRTC] Cannot handle answer: PeerConnection is null');
+    const pc = peerConnectionRef.current;
+    if (!pc || pc.signalingState !== 'have-local-offer') {
+      console.warn('[useWebRTC] Ignoring an answer we are not waiting for');
       return;
     }
     try {
-      console.log('[useWebRTC] Handling answer from peer');
-      await peerConnectionRef.current.setRemoteDescription(new RTCSessionDescription(answer));
-      console.log('[useWebRTC] Remote description (answer) set successfully');
+      await pc.setRemoteDescription(new RTCSessionDescription(answer));
+      await flushPendingCandidates(pc);
     } catch (err: any) {
-        console.error('[useWebRTC] Error handling answer:', err);
-        onError('Failed to establish connection (answer error).');
+      if (peerConnectionRef.current !== pc) return;
+      console.error('[useWebRTC] Error handling answer:', err);
+      onError('Failed to establish connection (answer error).');
     }
   }, [onError]);
 

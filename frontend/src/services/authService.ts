@@ -1,6 +1,7 @@
 import { User } from '../types';
 import { auditService } from './auditService';
 import { apiService } from './apiService';
+import { startSessionRenewal } from './sessionManager';
 
 // Define ApiResponse interface locally since it's not exported from apiService
 interface ApiResponse<T = any> {
@@ -21,13 +22,7 @@ interface LoginResponse {
   refresh: string;
 }
 
-interface RefreshTokenResponse {
-  access: string;
-}
-
 class AuthService {
-  private tokenRefreshInterval?: NodeJS.Timeout;
-
   /**
    * Authenticate user with username and password
    */
@@ -83,9 +78,7 @@ class AuthService {
         // Set authorization header for future requests
         apiService.setAuthToken(data.access);
         
-        // Set up automatic token refresh — access token expires in 15 minutes
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        this.setupTokenRefresh(expiresAt);
+        startSessionRenewal();
         
         // Log successful login
         auditService.logAuth('LOGIN', data.user.id);
@@ -109,12 +102,6 @@ class AuthService {
       await apiService.post('/auth/logout');
     } catch (error) {
       console.error('Logout error:', error);
-    } finally {
-      // Clear token refresh interval
-      if (this.tokenRefreshInterval) {
-        clearInterval(this.tokenRefreshInterval);
-        this.tokenRefreshInterval = undefined;
-      }
     }
   }
 
@@ -134,44 +121,6 @@ class AuthService {
       return null;
     } catch (error) {
       console.error('Token validation error:', error);
-      return null;
-    }
-  }
-
-  /**
-   * Refresh authentication token
-   */
-  async refreshToken(): Promise<string | null> {
-    try {
-      const refreshToken = localStorage.getItem('refresh_token');
-      if (!refreshToken) return null;
-
-      const response = await apiService.post<RefreshTokenResponse & { refresh?: string }>(
-        '/auth/refresh/',
-        { refresh: refreshToken }
-      );
-
-      // Express returns { access, refresh } directly. Some legacy API calls
-      // return { success, data }, so accept either response shape here.
-      const directResponse = response as unknown as RefreshTokenResponse & { refresh?: string };
-      const tokenData = response.data ?? directResponse;
-      const token = tokenData.access;
-
-      if (typeof token === 'string' && token) {
-        // Store updated tokens
-        localStorage.setItem('access_token', token);
-        if (tokenData.refresh) {
-          localStorage.setItem('refresh_token', tokenData.refresh);
-        }
-        apiService.setAuthToken(token);
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        this.setupTokenRefresh(expiresAt);
-        return token;
-      }
-      
-      return null;
-    } catch (error) {
-      console.error('Token refresh error:', error);
       return null;
     }
   }
@@ -367,43 +316,6 @@ class AuthService {
         errors: ['Unable to disable two-factor authentication'],
       };
     }
-  }
-
-  /**
-   * Setup automatic token refresh
-   */
-  private setupTokenRefresh(expiresAt: string): void {
-    if (this.tokenRefreshInterval) {
-      clearInterval(this.tokenRefreshInterval);
-    }
-
-    const expiryTime = new Date(expiresAt).getTime();
-    const currentTime = new Date().getTime();
-    const timeUntilExpiry = expiryTime - currentTime;
-    
-    // Refresh token 5 minutes before expiry
-    const refreshTime = Math.max(timeUntilExpiry - 5 * 60 * 1000, 60 * 1000);
-
-    this.tokenRefreshInterval = setTimeout(async () => {
-      try {
-        const newToken = await this.refreshToken();
-        
-        if (newToken) {
-          // Update stored token
-          localStorage.setItem('access_token', newToken);
-          apiService.setAuthToken(newToken);
-        } else {
-          // Refresh failed, logout user
-          this.logout();
-          window.location.href = '/login';
-        }
-      } catch (error) {
-        console.error('Auto token refresh error:', error);
-        // Force logout on refresh failure
-        this.logout();
-        window.location.href = '/login';
-      }
-    }, refreshTime);
   }
 
   /**

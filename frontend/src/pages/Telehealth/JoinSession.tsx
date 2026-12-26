@@ -46,7 +46,7 @@ const JoinSession: React.FC = () => {
       setError(null);
 
       // Search for session by room_id (backend now supports this filter).
-      const response = await apiClient.get(`/telehealth/sessions/`, {
+      const response = await apiClient.get(`/api/telehealth/sessions/`, {
         params: { room_id: roomId }
       });
 

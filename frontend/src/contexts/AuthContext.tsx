@@ -3,6 +3,7 @@ import { User, AuthState, UserRole } from '../types';
 import { authService } from '../services/authService';
 import { encryptionService } from '../services/encryptionService';
 import { auditService } from '../services/auditService';
+import { clearSession, onSessionExpired, startSessionRenewal } from '../services/sessionManager';
 
 interface AuthContextType {
   state: AuthState;
@@ -82,6 +83,14 @@ interface AuthProviderProps {
 export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [state, dispatch] = useReducer(authReducer, initialState);
 
+  // The server ended this login. Protected pages then show the sign-in page.
+  useEffect(() => onSessionExpired(() => {
+    void import('../services/apiClient').then(({ apiClient }) => {
+      delete apiClient.defaults.headers.common['Authorization'];
+    });
+    dispatch({ type: 'LOGOUT' });
+  }), []);
+
   // Initialize authentication on app start
   useEffect(() => {
     const initAuth = async () => {
@@ -102,6 +111,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             type: 'LOGIN_SUCCESS',
             payload: { user, token: decryptedToken },
           });
+          // Renewal timers do not survive a page reload.
+          startSessionRenewal();
           
           // Log successful authentication
           auditService.log({
@@ -114,8 +125,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         }
       } catch (error) {
         console.error('Auth initialization error:', error);
-        localStorage.removeItem('theracare_token');
-        localStorage.removeItem('user');
+        clearSession();
         dispatch({ type: 'LOGIN_FAILURE' });
         
         // Log failed authentication
@@ -207,10 +217,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       // Clear auth header and all stored tokens
       const { apiClient } = await import('../services/apiClient');
       delete apiClient.defaults.headers.common['Authorization'];
-      localStorage.removeItem('theracare_token');
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('refresh_token');
-      localStorage.removeItem('user');
+      clearSession();
       
       // Update state
       dispatch({ type: 'LOGOUT' });
@@ -220,10 +227,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       // Force logout even if API call fails
       const { apiClient } = await import('../services/apiClient');
       delete apiClient.defaults.headers.common['Authorization'];
-      localStorage.removeItem('theracare_token');
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('refresh_token');
-      localStorage.removeItem('user');
+      clearSession();
       dispatch({ type: 'LOGOUT' });
       window.location.href = 'https://safehavenrestorationministries.com/';
     }

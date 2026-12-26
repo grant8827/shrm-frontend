@@ -9,12 +9,11 @@ import axios, {
 } from 'axios';
 import { ApiResponse, PaginatedResponse } from '../types';
 import { encryptionService } from './encryptionService';
+import { expireSession, refreshSession } from './sessionManager';
 
 class ApiService {
   private client: AxiosInstance;
   private baseURL: string;
-  private isRefreshing: boolean = false;
-  private refreshSubscribers: ((token: string) => void)[] = [];
 
   constructor() {
     // Normalize base URL: apiService paths never include /api prefix,
@@ -116,43 +115,14 @@ class ApiService {
 
         // Handle 401 Unauthorized - try to refresh token
         if (this.getErrorStatus(error) === 401 && !originalRequest._retry) {
-          if (this.isRefreshing) {
-            // If already refreshing, wait for the new token
-            return new Promise((resolve) => {
-              this.refreshSubscribers.push((token: string) => {
-                this.setHeader(originalRequest, 'Authorization', `Bearer ${token}`);
-                resolve(this.client(originalRequest));
-              });
-            });
-          }
-
           originalRequest._retry = true;
-          this.isRefreshing = true;
+          const result = await refreshSession();
 
-          try {
-            const newToken = await this.refreshToken();
-            
-            if (newToken) {
-              // Update token in storage
-              localStorage.setItem('access_token', newToken);
-              
-              // Update the failed request with new token
-              this.setHeader(originalRequest, 'Authorization', `Bearer ${newToken}`);
-              
-              // Retry all queued requests with new token
-              this.refreshSubscribers.forEach(callback => callback(newToken));
-              this.refreshSubscribers = [];
-              
-              // Retry the original request
-              return this.client(originalRequest);
-            }
-          } catch (refreshError) {
-            // Refresh failed - log out user
-            this.handleUnauthorized();
-            return Promise.reject(refreshError);
-          } finally {
-            this.isRefreshing = false;
+          if (result.status === 'ok') {
+            this.setHeader(originalRequest, 'Authorization', `Bearer ${result.token}`);
+            return this.client(originalRequest);
           }
+          if (result.status === 'expired') expireSession();
         }
 
         if (this.getErrorStatus(error) === 403) {
@@ -163,38 +133,6 @@ class ApiService {
         return Promise.reject(error);
       }
     );
-  }
-
-  private async refreshToken(): Promise<string | null> {
-    try {
-      const refreshToken = localStorage.getItem('refresh_token');
-      
-      if (!refreshToken) {
-        throw new Error('No refresh token available');
-      }
-
-      // Use the same base URL as the main API client
-      // this.baseURL is already set from VITE_API_BASE_URL and includes '/api'
-      const response = await axios.post(
-        `${this.baseURL}/auth/refresh/`,
-        { refresh: refreshToken },
-        {
-          headers: { 'Content-Type': 'application/json' }
-        }
-      );
-
-      const responseData = this.parseUnknownRecord(response.data);
-      const accessToken = responseData?.access;
-      // Save the new refresh token that the backend rotates on each refresh
-      const newRefreshToken = responseData?.refresh;
-      if (typeof newRefreshToken === 'string') {
-        localStorage.setItem('refresh_token', newRefreshToken);
-      }
-      return typeof accessToken === 'string' ? accessToken : null;
-    } catch (error) {
-      console.error('Token refresh failed:', error);
-      return null;
-    }
   }
 
   private getStoredToken(): string | null {
@@ -262,16 +200,6 @@ class ApiService {
       console.error('Error decrypting response data:', error);
       return data; // Fallback to original data
     }
-  }
-
-  private handleUnauthorized(): void {
-    // Clear all stored credentials
-    localStorage.removeItem('theracare_token');
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('refresh_token');
-    
-    // Redirect to login
-    window.location.href = '/login';
   }
 
   private handleForbidden(): void {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import { isCallActive } from '../utils/callActivity';
 
 // 5 minutes of inactivity before showing the warning
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 300 000 ms
@@ -26,6 +27,7 @@ interface UseIdleTimerReturn {
  * After IDLE_TIMEOUT_MS of no activity, sets showWarning = true and begins
  * a WARNING_DURATION_SECONDS countdown.  When the countdown reaches 0 the
  * provided onLogout callback is invoked.
+ * A telehealth call in any tab counts as activity.
  */
 export function useIdleTimer(onLogout: () => void): UseIdleTimerReturn {
   const [showWarning, setShowWarning] = useState(false);
@@ -35,6 +37,7 @@ export function useIdleTimer(onLogout: () => void): UseIdleTimerReturn {
   const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const secondsLeftRef = useRef(WARNING_DURATION_SECONDS);
   const onLogoutRef = useRef(onLogout);
+  const resetTimerRef = useRef<() => void>(() => undefined);
 
   // Keep logout ref up to date without re-registering effects
   useEffect(() => {
@@ -55,6 +58,10 @@ export function useIdleTimer(onLogout: () => void): UseIdleTimerReturn {
 
     stopCountdown();
     countdownIntervalRef.current = setInterval(() => {
+      if (isCallActive()) {
+        resetTimerRef.current();
+        return;
+      }
       secondsLeftRef.current -= 1;
       setSecondsLeft(secondsLeftRef.current);
 
@@ -80,9 +87,14 @@ export function useIdleTimer(onLogout: () => void): UseIdleTimerReturn {
 
     // Start a fresh idle timer
     idleTimerRef.current = setTimeout(() => {
-      startCountdown();
+      if (isCallActive()) {
+        resetTimerRef.current();
+      } else {
+        startCountdown();
+      }
     }, IDLE_TIMEOUT_MS);
   }, [startCountdown, stopCountdown]);
+  resetTimerRef.current = resetTimer;
 
   useEffect(() => {
     // Start the initial idle timer

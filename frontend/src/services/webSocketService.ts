@@ -3,12 +3,13 @@
  * Uses socket.io-client to communicate with the Socket.io signaling server.
  *
  * The backend signaling server (signalingServer.js) expects:
- *   connect auth:  { userId, token, displayName, role }
+ *   connect auth:  { token } – identity is taken from the verified token
  *   client emits:  join-room, offer, answer, ice-candidate, leave-room, heartbeat
  *   server emits:  room-joined, participant-joined, participant-left,
- *                  offer, answer, ice-candidate, buffered-candidates
+ *                  offer, answer, ice-candidate, join-error
  */
 import { io, Socket } from 'socket.io-client';
+import { expireSession, refreshSession } from './sessionManager';
 
 export interface WebSocketMessage {
   type: string;
@@ -42,12 +43,12 @@ class WebSocketService {
   connect(
     sessionId: string,
     userId: string,
-    token?: string,
     displayName?: string,
     role?: string,
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       let hasConnectedOnce = false;
+      let authFailures = 0;
       // Close any existing connection cleanly
       if (this.socket) {
         this.socket.removeAllListeners();
@@ -61,32 +62,40 @@ class WebSocketService {
       const rawBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
       const serverUrl = rawBase.replace(/\/api\/?$/, '') || 'http://localhost:8000';
 
-      // Token falls back to localStorage
-      const authToken = token ?? localStorage.getItem('access_token') ?? '';
-
-      this.socket = io(serverUrl, {
+      const socket = io(serverUrl, {
         path: '/socket.io',
-        auth: {
+        // Evaluated on every (re)connection so a long call always presents the
+        // current token rather than the one it started with.
+        auth: (callback) => callback({
           userId,
-          token: authToken,
+          token: localStorage.getItem('access_token') ?? '',
           displayName: displayName ?? userId,
           role: role ?? 'client',
-        },
+        }),
         transports: ['websocket', 'polling'],
-        reconnectionAttempts: 5,
+        // Keep trying for as long as the call page is open.
+        reconnectionAttempts: Infinity,
         reconnectionDelay: 1000,
+        reconnectionDelayMax: 5000,
         timeout: 10000,
       });
+      this.socket = socket;
+
+      const reconnectAfter = (delay: number) => {
+        setTimeout(() => {
+          if (this.socket === socket && !socket.connected) socket.connect();
+        }, delay);
+      };
 
       // ── Forward server events to listeners ─────────────────────────────
       const serverEvents: string[] = [
         'room-joined',
         'participant-joined',
         'participant-left',
+        'session-replaced',
         'offer',
         'answer',
         'ice-candidate',
-        'buffered-candidates',
         'request-transcription',
         'transcription-response',
         'deepgram-ready',
@@ -107,6 +116,8 @@ class WebSocketService {
       this.socket.on('disconnect', (reason: string) => {
         console.warn('[WS] Disconnected:', reason);
         this._emit('disconnected', { reason });
+        // Socket.IO does not reconnect by itself when the server closed it.
+        if (reason === 'io server disconnect') reconnectAfter(1000);
       });
 
       this.socket.on('connect', () => {
@@ -125,13 +136,45 @@ class WebSocketService {
           });
           console.log('[WS] Rejoined room after reconnect:', this.roomId);
         }
+        if (hasConnectedOnce) this._emit('reconnected', {});
         hasConnectedOnce = true;
+        authFailures = 0;
         resolve();
       });
 
-      this.socket.on('connect_error', (err: Error) => {
+      // Room access could not be checked just now; ask again.
+      socket.on('join-error', (data: { code?: string }) => {
+        if (data?.code !== 'UNAVAILABLE') {
+          this._emit('join-error', data);
+          return;
+        }
+        setTimeout(() => {
+          if (this.socket === socket && this.roomId) this.joinRoom(this.roomId);
+        }, 3000);
+      });
+
+      socket.on('connect_error', async (err: Error & { data?: { code?: string } }) => {
         console.error('[WS] Socket.io connection error:', err.message);
-        reject(err);
+
+        if (err.data?.code === 'AUTH') {
+          authFailures += 1;
+          const result = await refreshSession();
+          if (this.socket !== socket) return;
+          if (result.status === 'expired') {
+            expireSession();
+            reject(err);
+          } else if (authFailures > 3) {
+            reject(err);
+            this._emit('connection-refused', {});
+          } else {
+            reconnectAfter(result.status === 'ok' ? 0 : 5000);
+          }
+          return;
+        }
+
+        this._emit('connection-delayed', {});
+        // active === false means Socket.IO will not retry on its own.
+        if (!socket.active) reconnectAfter(3000);
       });
     });
   }
@@ -141,11 +184,12 @@ class WebSocketService {
    * Emits the `join-room` event the server expects.
    */
   joinRoom(roomId: string, sessionId?: string): void {
+    this.roomId = roomId;
     if (!this.socket?.connected) {
-      console.warn('[WS] joinRoom called before socket is connected');
+      // The room is joined when the connection comes back.
+      console.warn('[WS] joinRoom called while disconnected');
       return;
     }
-    this.roomId = roomId;
     this.socket.emit('join-room', {
       roomId,
       sessionId: sessionId ?? this.sessionId ?? roomId,
