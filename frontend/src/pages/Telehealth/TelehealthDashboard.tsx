@@ -301,7 +301,15 @@ const TelehealthDashboard: React.FC = () => {
       navigate(`/telehealth/session/${sessionId}`);
     } catch (err) {
       console.error('Could not join session:', err);
-      showError('You could not join this session. Please try again.');
+      const response = (err as { response?: { status?: number; data?: { error?: string } } })?.response;
+      if (!response) {
+        showError('We could not reach the server. Check your internet connection and try again.');
+      } else if (response.status && response.status < 500 && response.data?.error) {
+        showError(response.data.error);
+        void loadSessions();
+      } else {
+        showError('You could not join this session. Please try again.');
+      }
     }
   };
 
@@ -364,6 +372,12 @@ const TelehealthDashboard: React.FC = () => {
   const todayKey = clinicDateKey(new Date());
   const isCurrentOrFutureClinicDay = (session: TelehealthSession) => clinicDateKey(session.scheduledAt) >= todayKey;
   const isPastClinicDay = (session: TelehealthSession) => clinicDateKey(session.scheduledAt) < todayKey;
+  // Why a session can no longer be joined, or null when it still can.
+  const closedLabel = (session: TelehealthSession): string | null => {
+    if (session.status === 'cancelled') return 'Cancelled';
+    if (!isPastClinicDay(session)) return null;
+    return session.status === 'ended' ? 'Completed' : 'Expired';
+  };
   const scheduledSessions = sessions
     .filter((session) => ['scheduled', 'active', 'ended'].includes(session.status))
     .filter(isCurrentOrFutureClinicDay)
@@ -785,15 +799,19 @@ const TelehealthDashboard: React.FC = () => {
                         </>
                       )}
                     </Box>
-                    <Button
-                      variant="contained"
-                      color="error"
-                      startIcon={<VideoCall />}
-                      onClick={() => handleJoinSession(session.id)}
-                      size="small"
-                    >
-                      Join
-                    </Button>
+                    {closedLabel(session) ? (
+                      <Chip label={closedLabel(session)} size="small" />
+                    ) : (
+                      <Button
+                        variant="contained"
+                        color="error"
+                        startIcon={<VideoCall />}
+                        onClick={() => handleJoinSession(session.id)}
+                        size="small"
+                      >
+                        Join
+                      </Button>
+                    )}
                   </CardActions>
                 </Card>
               </Grid>
@@ -809,15 +827,18 @@ const TelehealthDashboard: React.FC = () => {
               <ListItem
                 secondaryAction={
                   <Box sx={{ display: 'flex', gap: 1 }}>
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<VideoCall />}
-                      onClick={() => handleJoinSession(session.id)}
-                      disabled={session.status === 'cancelled' || (session.status === 'ended' && isPastClinicDay(session))}
-                    >
-                      {session.status === 'ended' && isPastClinicDay(session) ? 'Completed' : 'Join'}
-                    </Button>
+                    {closedLabel(session) ? (
+                      <Chip label={closedLabel(session)} size="small" />
+                    ) : (
+                      <Button
+                        variant="outlined"
+                        size="small"
+                        startIcon={<VideoCall />}
+                        onClick={() => handleJoinSession(session.id)}
+                      >
+                        Join
+                      </Button>
+                    )}
                   </Box>
                 }
               >
@@ -1075,9 +1096,9 @@ const TelehealthDashboard: React.FC = () => {
       <EmergencySessionDialog
         open={openEmergencyDialog}
         onClose={() => setOpenEmergencyDialog(false)}
-        onSessionCreated={() => {
-          loadSessions();
-          showSuccess('Emergency session created and email sent to client!');
+        onSessionCreated={(sessionId) => {
+          showSuccess('Emergency session started. A join link is being emailed to the client.');
+          navigate(`/telehealth/session/${sessionId}`);
         }}
       />
     </Box>

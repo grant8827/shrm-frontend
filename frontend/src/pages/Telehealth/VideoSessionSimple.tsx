@@ -59,7 +59,8 @@ const VideoSession: React.FC = () => {
   const [sessionDuration, setSessionDuration] = useState(0);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [sessionData, setSessionData] = useState<SessionDetails | null>(null);
-  const [sessionError, setSessionError] = useState<'not_found' | 'forbidden' | 'not_started' | 'unavailable' | 'replaced' | null>(null);
+  const [sessionError, setSessionError] = useState<'not_found' | 'forbidden' | 'not_started' | 'closed' | 'unavailable' | 'replaced' | null>(null);
+  const [closedReason, setClosedReason] = useState<string | null>(null);
 
   // Recording and Transcription
   const [isRecording, setIsRecording] = useState(false);
@@ -158,14 +159,18 @@ const VideoSession: React.FC = () => {
         setSessionData(session);
         console.log('[VIDEO] Session loaded:', session);
       } catch (error: unknown) {
-        const status = (error as { response?: { status?: number } })?.response?.status;
+        const response = (error as { response?: { status?: number; data?: { error?: string } } })?.response;
+        const status = response?.status;
         if (status === 404) {
           setSessionError('not_found');
         } else if (status === 403) {
           setSessionError('forbidden');
+        } else if (status === 409) {
+          // Expired for the day, or cancelled. The server says which.
+          setClosedReason(response?.data?.error ?? null);
+          setSessionError('closed');
         } else {
-          // Expired for the day (409), or the server could not be reached.
-          setSessionError(status === 409 ? 'not_found' : 'unavailable');
+          setSessionError('unavailable');
           console.error('[VIDEO] Error fetching session:', error);
         }
       }
@@ -797,6 +802,11 @@ const VideoSession: React.FC = () => {
         title: 'Meeting Not Started',
         message: 'This session is scheduled but has not started yet. Please wait in the waiting room or come back at your appointment time.',
         color: '#3b82f6',
+      },
+      closed: {
+        title: 'Session No Longer Available',
+        message: `${closedReason ?? 'This session has expired or was cancelled'}. Please contact your provider for a new session.`,
+        color: '#f97316',
       },
       unavailable: {
         title: 'Connection Problem',

@@ -29,7 +29,7 @@ interface User {
 interface EmergencySessionDialogProps {
   open: boolean;
   onClose: () => void;
-  onSessionCreated: () => void;
+  onSessionCreated: (sessionId: string) => void;
 }
 
 const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
@@ -42,8 +42,6 @@ const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
   
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState(false);
-  const [createdSessionUrl, setCreatedSessionUrl] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -86,11 +84,9 @@ const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
 
       const response = await apiClient.post('/api/telehealth/sessions/create_emergency', requestData);
       
-      // Store the session URL
-      setCreatedSessionUrl(response.data.session_url);
-      setSuccess(true);
-      
-      // Don't auto-close, let user copy the link
+      resetForm();
+      onClose();
+      onSessionCreated(response.data.session.id);
     } catch (error: any) {
       console.error('Error creating emergency session:', error);
       setError(
@@ -106,24 +102,12 @@ const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
   const resetForm = () => {
     setSelectedPatientId('');
     setError(null);
-    setSuccess(false);
-    setCreatedSessionUrl(null);
   };
 
   const handleClose = () => {
     if (!loading) {
       resetForm();
       onClose();
-      if (success) {
-        onSessionCreated();
-      }
-    }
-  };
-
-  const copyToClipboard = () => {
-    if (createdSessionUrl) {
-      navigator.clipboard.writeText(createdSessionUrl);
-      alert('Join link copied to clipboard!');
     }
   };
 
@@ -145,14 +129,8 @@ const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
           </Alert>
         )}
 
-        {success && (
-          <Alert severity="success" sx={{ mb: 2 }}>
-            Emergency session created! Email sent to client successfully.
-          </Alert>
-        )}
-
         <Alert severity="warning" sx={{ mb: 3 }}>
-          This will create an emergency session and send an email with a join link to the selected client.
+          This will create an emergency session and send an email with a join link to the selected client. You will go straight into the call.
         </Alert>
 
         <FormControl fullWidth>
@@ -162,7 +140,7 @@ const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
             value={selectedPatientId}
             onChange={(e) => setSelectedPatientId(e.target.value as string)}
             label="Select Client *"
-            disabled={loading || success}
+            disabled={loading}
           >
             {patients.map((patient) => (
               <MenuItem key={patient.id} value={patient.id}>
@@ -188,46 +166,21 @@ const EmergencySessionDialog: React.FC<EmergencySessionDialogProps> = ({
             </Typography>
           </Box>
         )}
-        
-        {/* Show join link after successful creation */}
-        {success && createdSessionUrl && (
-          <Box sx={{ mt: 3, p: 2, bgcolor: 'success.light', borderRadius: 1 }}>
-            <Typography variant="h6" gutterBottom sx={{ color: 'success.dark' }}>
-              ✅ Emergency Session Created!
-            </Typography>
-            <Typography variant="body2" gutterBottom>
-              Email sent to client. You can also copy and share this link:
-            </Typography>
-            <Box sx={{ mt: 1, p: 1, bgcolor: 'white', borderRadius: 1, display: 'flex', alignItems: 'center', gap: 1 }}>
-              <Typography variant="body2" sx={{ flex: 1, fontFamily: 'monospace', wordBreak: 'break-all' }}>
-                {createdSessionUrl}
-              </Typography>
-              <Button size="small" variant="outlined" onClick={copyToClipboard}>
-                Copy
-              </Button>
-            </Box>
-            <Typography variant="caption" sx={{ mt: 1, display: 'block', color: 'text.secondary' }}>
-              💡 Both you and the client should use this same link to join the session
-            </Typography>
-          </Box>
-        )}
       </DialogContent>
 
       <DialogActions>
         <Button onClick={handleClose} disabled={loading}>
-          {success ? 'Close' : 'Cancel'}
+          Cancel
         </Button>
-        {!success && (
-          <Button
-            onClick={handleCreateEmergencySession}
-            variant="contained"
-            color="error"
-            disabled={loading}
-            startIcon={loading && <CircularProgress size={20} />}
-          >
-            {loading ? 'Creating...' : 'Start Emergency Session'}
-          </Button>
-        )}
+        <Button
+          onClick={handleCreateEmergencySession}
+          variant="contained"
+          color="error"
+          disabled={loading}
+          startIcon={loading && <CircularProgress size={20} />}
+        >
+          {loading ? 'Starting...' : 'Start Emergency Session'}
+        </Button>
       </DialogActions>
     </Dialog>
   );
